@@ -53980,7 +53980,7 @@ struct Skater {
   int rail = -1, lastRail = -1, gType = 0, wantMod = 0, vertQ = -1;
   float gs = 0, gv = 0, gdir = 1, bal = 0, balV = 0, gT = 0, gYaw = 0, noGrind = 0, vertU = 0, aimYaw = 0;
   vec3 snapO, press;
-  bool manual = false, manDead = false, manNew = true, manW = false, manS = false;
+  bool manual = false, manDead = false, manNew = true, manW = false, manS = false, manNose = false;
   float mBal = 0, mBalV = 0, mT = 0, tired = 0;  // tired: balance seconds already spent in this combo
   int tow = -1, towCan = -1, towN = 0;
   uint32_t towGen = 0;
@@ -54047,7 +54047,8 @@ struct Skater {
     }
     // Riding switch is harder: name the trick for it and pay it a little more. The badge
     // on the score already calls stance < 0 SWITCH, so the words follow it.
-    const bool sw = stance < 0 && name.compare(0, 7, "Switch ") != 0;
+    const bool sw = hero.mode == PM_BOARD && stance < 0 && name.compare(0, 7, "Switch ") != 0;
+    // stance outlives the board - without the mode check a car NEAR MISS would ride switch
     const std::string nm = sw ? "Switch " + name : name;
     float k = std::max(.4f, powf(.82f, (float)std::count(recent.begin(), recent.end(), nm)));
     recent.push_back(nm);
@@ -54224,6 +54225,10 @@ struct Skater {
     snd.play(SX_WHOOSH, .5f);
   }
   void flipKey(const FlipDef &f) {  // airborne key press: start, extend to a double or triple, or keep it for the next pop
+    if (grab) {
+      flipBuf = nullptr;
+      return;
+    }  // a held grab owns the air: flip presses wait, and a buffered one is dropped
     if (!flip) {
       if (tl < f.dur * .40f) {
         flipBuf = &f;
@@ -55102,9 +55107,10 @@ struct Skater {
         mBal = r.r(-.06f, .06f);
         manW = in.down[K_UP];
         manS = in.down[K_DOWN];
+        manNose = in.down[K_UP] && !in.down[K_DOWN];  // W as it starts: nose manual, the harder one
         if (manNew) {
           beginRec();
-          trick("Manual", 80);
+          trick(manNose ? "Nose Manual" : "Manual", manNose ? 100 : 80);
           event(2);
           manNew = false;
         }
@@ -55122,17 +55128,17 @@ struct Skater {
       mT += DT;
       tired += DT;
       float in_ = (in.down[K_UP] && !manW ? 1.f : 0) - (in.down[K_DOWN] && !manS ? 1.f : 0);
-      mBalV = damp(mBalV, wobble(mBal, mT, 3.1f), 6, DT);
+      mBalV = damp(mBalV, wobble(mBal, mT, manNose ? 3.7f : 3.1f) * (manNose ? 1.16f : 1), 6, DT);
       mBal += (mBalV + in_ * 2.1f) * DT;
       if (cb.on) {
-        cb.base += 110 * stale() * DT;
+        cb.base += (manNose ? 130.f : 110.f) * stale() * DT;
         cb.timer = COMBO_T;
       }
       if (fabsf(mBal) > 1) {
         manual = false;
         manDead = true;
         vel *= .7f;
-        popup("Lost the manual", {1, .7f, .3f, 1}, 20, 1);
+        popup(manNose ? "Lost the nose manual" : "Lost the manual", {1, .7f, .3f, 1}, 20, 1);
         if (cb.on) {
           cb.timer = .4f;
           saveRec(false);
@@ -55263,10 +55269,8 @@ struct Skater {
     int gk = in.down[K_INDY] ? (wantMod > 0 ? 3 : wantMod < 0 ? 4 : 1)
                              : in.down[K_METHOD] ? (wantMod > 0 ? 5 : wantMod < 0 ? 6 : 2) : 0;
     if (gk && !flip && airT > .06f && (tl > .16f || grab)) {
-      if (!grab) {
-        grab = gk;
-        grabT = 0;
-      }
+      if (!grab) grabT = 0;
+      grab = gk;  // the lean keys steer the hand while the grab is held
       grabT += DT;
       if (!grabScored && grabT > .12f) {
         grabScored = true;
@@ -67013,6 +67017,7 @@ struct Missions {
   std::vector<int> wanted;
   long shift = 0;
   int streak = 0, level = 0;
+  bool routePend = false;  // courier: a package is aboard but its route is not set up yet
   float best = 0;
   uint32_t beaten = 0, raced = 0;
   std::string where;
@@ -68334,6 +68339,7 @@ void Missions::sideBegin(int kind, int n) {
   cnt = n;
   shift = 0;
   streak = 0;
+  routePend = false;
   for (auto &q : num) q = 0;
   for (auto &a : act) a.on = false;
   race = Race();
@@ -68705,19 +68711,39 @@ void Missions::tricks(float dt) {
 // Dispatch stands by Bryant Park. Pay follows the run's length, how clean the package
 // arrives and a streak of on-time runs; a wipeout dents the package, lateness pays nothing.
 void Missions::courier(float dt) {
+  // E ends the shift wherever he is: being off the bike must not trap him in the job
+  if (gKeys.act && t > .5f) {
+    gKeys.act = false;
+    quit("END OF SHIFT");
+    return;
+  }
   Vehicle *c = mine();
-  if (!c || c->wrecked) {
+  const bool bike = c && !c->wrecked && c->s().cls != VC_CAR;  // two wheels only: a car is not a courier bike
+  if (st == 1 && !routePend) {  // the clock and the dent check run whether or not he is on the bike
+    num[0] -= dt;
+    const bool down = hero.mode == PM_RAGDOLL || hero.dead;
+    if (down && num[3] < 1 && num[2] > .55f) {  // one wipeout dents the package, not five
+      num[3] = 1;
+      num[2] = std::max(.55f, num[2] - .25f);
+      static const char *ow[] = {"The package is not a coffee table!", "You delivered that one sideways.", "That crunch was the contents."};
+      gDash.say("DISPATCH", ow[r.i(3)], 0xffb04a, 2.5f);
+    }
+    if (!down) num[3] = 0;
+    if (num[0] <= 0) {
+      gDash.say("DISPATCH", "Too late. They gave the job to a rollerblader", 0xffb04a, 3);
+      streak = 0;
+      routePend = false;
+      next(2);
+      return;
+    }
+  }
+  if (!bike) {
     noGoal("You need a bike for this. Any two wheels will do");
     if ((num[7] += dt) > 8) quit("SHIFT DROPPED");
     return;
   }
   num[7] = 0;
   nurse(.5f);
-  if (gKeys.act && t > .5f) {
-    gKeys.act = false;
-    quit("END OF SHIFT");
-    return;
-  }
   gDash.countName = "RUNS";
   gDash.count = streak;
   gDash.countMax = 0;
@@ -68740,10 +68766,12 @@ void Missions::courier(float dt) {
     if (at(mark[0], 2.6f) && len(hero.v) < 1.4f) {
       a.on = false;
       snd.play(SX_DOOR);
+      routePend = true;  // set the route up on the first tick he rolls away with it
       next();
     }
   } else if (st == 1) {
-    if (fresh) {  // a lane far enough away to be worth the trip, on this side of the river
+    if (routePend) {  // one-shot setup: waits for a usable bike, runs exactly once per delivery
+      routePend = false;
       const Lane *l = nullptr;
       for (int k = 0; k < 200 && !l; k++) {
         const Lane &q = gMap.lane[r.i((int)gMap.lane.size())];
@@ -68766,23 +68794,8 @@ void Missions::courier(float dt) {
       num[3] = 0;                                // was he down last tick
       gDash.say("DISPATCH", "Run it to " + where + ". Undamaged and on time is the whole job", 0xffb04a, 3);
     }
-    num[0] -= dt;
     gDash.timer = std::max(0.f, num[0]);
     goal(mark[0], "Deliver to " + where, 3);
-    const bool down = hero.mode == PM_RAGDOLL || hero.dead;
-    if (down && num[3] < 1 && num[2] > .55f) {  // one wipeout dents the package, not five
-      num[3] = 1;
-      num[2] = std::max(.55f, num[2] - .25f);
-      static const char *ow[] = {"The package is not a coffee table!", "You delivered that one sideways.", "That crunch was the contents."};
-      gDash.say("DISPATCH", ow[r.i(3)], 0xffb04a, 2.5f);
-    }
-    if (!down) num[3] = 0;
-    if (num[0] <= 0) {
-      gDash.say("DISPATCH", "Too late. They gave the job to a rollerblader", 0xffb04a, 3);
-      streak = 0;
-      next(2);
-      return;
-    }
     if (at(mark[0], 7) && len(hero.v) < 1.4f) {
       streak++;
       long d = (long)(num[1] * num[2] * (1 + .15f * std::min(streak, 10)) + num[0] * .8f);
@@ -70046,7 +70059,7 @@ static const KeySheet &keySheet(int g) {
           {"S", "Brake"},
           {"A D", "Steer, spin in the air"},
           {"SPACE", "Hold, let go to ollie"},
-          {"SHIFT", "Hold: manual, W S balance"},
+          {"SHIFT", "Hold: manual, +W nose, W S balance"},
           {"A D", "Balance on a rail"},
           {"E", "Grab a car's bumper"}}},
         {"FLIPS IN THE AIR",
@@ -71153,7 +71166,7 @@ struct Hud {
                       {"Press F next to any car to take it", false, 0, -999},
                       {"Press B for the next radio station", false, 0, -999},
                       {"In the air: [S] [W] flip the bike, [J] [K] [L] are tricks", false, 0, -999},
-                      {"Hold SHIFT when you land: a manual keeps the combo going", false, 0, -999},
+                      {"Hold SHIFT when you land: a manual keeps the combo going; hold W too and it is a nose manual", false, 0, -999},
                       {"Press M for the city map: jobs, shops, your own pin", false, 0, -999}};
   int lesson = -1;
   float lessonT = 0, quiet = 0, wallT = 0;
