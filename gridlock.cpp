@@ -1960,6 +1960,7 @@ struct PartV {
 // Time of day and weather. hour runs 0..24; everything that changes with it reads it here.
 struct Env {
   float hour = 17.1f, rain = 0, wet = 0, fog = 0, rate = .5f;  // rate: game minutes per real second
+  int season = 1;  // 0 summer, 1 autumn, 2 winter, 3 spring: what the street trees are up to
   float night() const {
     float h = fmodf(hour + 24, 24.f);
     return h > 12 ? smooth(18.6f, 20.4f, h) : 1 - smooth(5.2f, 6.8f, h);
@@ -1977,6 +1978,10 @@ struct Env {
   }
 };
 static Env gEnv;
+
+// Season and option knobs shared by the leaf system, the HUD and the options screen.
+static float gLeafMul = 1;  // leaf and snow density, from the options screen
+static int gHudHC = 0;      // high-contrast HUD on/off
 
 // Colours of sky and light by the height of the sun, in linear HDR units; blended between rows.
 enum Pal {
@@ -35472,25 +35477,39 @@ struct Fx {
   }
 
   // Advances everything to the moment of s. During a replay s comes from the past: the requests logged for the time in between are played back.
-  // ---- autumn, 2002: the street trees let go, the wind walks the leaves along ----
+  // ---- the street trees keep the calendar: autumn leaves, winter snow, a light spring fall ----
   float leafT = 0;
   void leaves(const Snap &s, float dt) {
-    if (gEnv.rain > .55f || gEnv.fog > .8f) return;
-    const float park = inPark(s.pos.x, s.pos.z) ? 2.6f : 1.f;
-    leafT += dt * (gEnv.night() > .5f ? 2.2f : 4.4f) * park * (1 - sat(gEnv.rain * 1.6f));
+    if (gEnv.rain > .55f || gEnv.fog > .8f || gEnv.season == 0) return;
+    const bool snow = gEnv.season == 2;
     static const vec3 cs[] = {{.78f, .38f, .10f}, {.72f, .17f, .09f}, {.55f, .36f, .14f}, {.86f, .64f, .15f}};
+    static const vec3 sn[] = {{.92f, .94f, .98f}, {.85f, .88f, .95f}, {.97f, .97f, 1.f}};
+    static const vec3 pet[] = {{.78f, .82f, .48f}, {.62f, .78f, .32f}, {.85f, .88f, .55f}};
+    const float park = inPark(s.pos.x, s.pos.z) ? 2.6f : 1.f;
+    const float rate = gEnv.season == 1 ? (gEnv.night() > .5f ? 2.2f : 4.4f)
+                       : gEnv.season == 2 ? (gEnv.night() > .5f ? 1.8f : 3.4f)
+                                          : (gEnv.night() > .5f ? 1.0f : 2.0f);  // spring: a light fall
+    leafT += dt * rate * park * gLeafMul * (1 - sat(gEnv.rain * 1.6f));
     while (leafT >= 1) {
       leafT -= 1;
       vec3 p{s.pos.x + r.r(-26, 26), s.pos.y + r.r(3.5f, 8), s.pos.z + r.r(-26, 26)};
       if (p.y < 2.5f) p.y = 2.5f + r.r(0, 2);
-      vec3 v{sinf(gTime * .29f + p.z * .05f) * 1.3f + .4f, -r.r(.45f, .75f), cosf(gTime * .23f + p.x * .04f) * 1.0f};
-      add(p, v, r.r(9, 14), r.r(.045f, .085f), r.r(.06f, .11f), cs[r.i(4)], .92f, LEAF, 1.8f, .12f);
+      if (snow) {  // the same flutter, slower and white; it settles into drifts
+        vec3 v{sinf(gTime * .29f + p.z * .05f) * 1.1f + .3f, -r.r(.28f, .5f), cosf(gTime * .23f + p.x * .04f) * .9f};
+        add(p, v, r.r(7, 11), r.r(.035f, .06f), r.r(.05f, .085f), sn[r.i(3)], .95f, LEAF, 1.05f, .10f);
+      } else {
+        vec3 v{sinf(gTime * .29f + p.z * .05f) * 1.3f + .4f, -r.r(.45f, .75f), cosf(gTime * .23f + p.x * .04f) * 1.0f};
+        const vec3 &cc = gEnv.season == 3 ? pet[r.i(3)] : cs[r.i(4)];
+        add(p, v, r.r(9, 14), r.r(.045f, .085f), r.r(.06f, .11f), cc, .92f, LEAF, 1.8f, .12f);
+      }
     }
-    if (s.mode == PM_BOARD && len(s.vel) > 5 && r.chance(dt * 7))  // kick through a heap of settled leaves
-      for (int i = 0; i < 3; i++)
+    if (s.mode == PM_BOARD && len(s.vel) > 5 && r.chance(dt * 7))  // kick through a heap of leaves, or a drift
+      for (int i = 0; i < 3; i++) {
+        const vec3 &cc = snow ? sn[r.i(3)] : gEnv.season == 3 ? pet[r.i(3)] : cs[r.i(4)];
         add(s.pos + vec3{0, .08f, 0} + r.dir() * .3f,
             s.vel * r.r(.1f, .4f) + vec3{r.r(-1.2f, 1.2f), r.r(1.2f, 2.6f), r.r(-1.2f, 1.2f)}, r.r(1.5f, 3.5f),
-            r.r(.04f, .07f), .1f, cs[r.i(4)], .9f, LEAF, .35f, .3f);
+            r.r(.04f, .07f), .1f, cc, .9f, LEAF, snow ? .5f : .35f, .3f);
+      }
   }
 
   void step(const Snap &s, float dt) {
@@ -35615,11 +35634,13 @@ struct Fx {
         for (int i = rate(8, 6, dt); i > 0; i--)
           add(e.p, {r.r(-.05f, .25f), r.r(.45f, .85f), r.r(-.1f, .1f)}, 2.0f, .06f, .50f, steam, .20f, VAPOUR, -.1f, .4f);
     }
-    for (int i = rate(9, 5, dt); i > 0; i--) {
-      vec3 p{r.r(-45, 45), r.r(5, 8), r.r(8, 44)};
-      static const unsigned lc[] = {0xc98f24, 0xb0651f, 0xa3942c, 0x94401f};
-      add(p, {r.r(-.8f, .1f), -.5f, r.r(-.4f, .3f)}, 11, .050f, .050f, rgb(lc[r.i(4)]) * r.r(.75f, 1), 1, LEAF, .1f, .9f);
-    }
+    if (gEnv.season != 0)
+      for (int i = rate(gEnv.season == 2 ? 12 : gEnv.season == 1 ? 9 : 5, 5, dt); i > 0; i--) {
+        vec3 p{r.r(-45, 45), r.r(5, 8), r.r(8, 44)};
+        static const unsigned lc[] = {0xc98f24, 0xb0651f, 0xa3942c, 0x94401f}, sc[] = {0xe8ecf2, 0xdfe4ee, 0xf4f6fa};
+        const unsigned cc = gEnv.season == 2 ? sc[r.i(3)] : gEnv.season == 3 ? 0xa8c46a : lc[r.i(4)];
+        add(p, {r.r(-.8f, .1f), gEnv.season == 2 ? -.3f : -.5f, r.r(-.4f, .3f)}, 11, .050f, .050f, rgb(cc) * r.r(.75f, 1), 1, LEAF, gEnv.season == 2 ? .06f : .1f, .9f);
+      }
     float sp = len(s.vel);
     if (s.flags & SNF_GRIND) {
       bool mt = s.flags & SNF_METAL;
@@ -55055,15 +55076,15 @@ struct Skater {
       if (pushT < 0 || pushT > .78f) pushT = pushT < 0 ? .10f : 0;
       float w = pushT > .18f && pushT < .48f ? 1.f : 0;
       if (pushT >= .18f && pushT - DT < .18f) snd.play(SX_PUSH, .35f, 0, r.r(.9f, 1.1f));
-      s += (1.6f + 13.f * w) * (1 - s / PUSH_MAX) * DT;
+      s += (1.6f + 13.f * w) * (1 - s / PUSH_MAX) * DT * (1 - .12f * sat(gEnv.wet));  // wet pavement: the push bites less
     }
     if (pushT >= 0) {
       pushT += DT;
       if (pushT > .78f && !wantPush) pushT = -1;
     }
-    float drag = .16f + .0055f * s * s + (manual ? .25f : 0) + (wet > .5f ? .6f : 0);
+    float drag = .16f + .0055f * s * s + (manual ? .25f : 0) + (wet > .5f ? .6f : 0) + .25f * sat(gEnv.wet);
     if (brake) {
-      drag += 8.5f;
+      drag += 8.5f * (1 - .35f * sat(gEnv.wet));  // braking slips on a wet street
       brakeT = .1f;
       pushT = -1;
     }
@@ -55338,7 +55359,7 @@ struct Skater {
     tired += DT;
     q.at(gs, &d);
     d = d * gdir;
-    gv += -GRAV * d.y * DT - (q.surf == SF_METAL ? .45f : 1.0f) * DT;
+    gv += -GRAV * d.y * DT - (q.surf == SF_METAL ? .45f : 1.0f) * DT * (1 - .3f * sat(gEnv.wet));  // wet rails run fast
     gs += gv * gdir * DT;
     snapO = damp(snapO, {0, 0, 0}, 16, DT);
     pos = q.at(gs, &d) + snapO;
