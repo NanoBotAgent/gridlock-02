@@ -53967,6 +53967,21 @@ struct Combo {
   int rail = -1;
 };
 static long gStylePay = 0;  // the last banked skate combo; paid out as style cash in Missions::step when no job is running
+
+// ---- the daily challenge: one small task, rolled with the in-game day, paid at $150 ----
+// The counters live here because the scorer and the courier touch them; the logic
+// that pays and announces sits with the missions, where places.pay is visible.
+static long gTrickTotal = 0;  // every trick landed, since the beginning
+static long gDay = 0;         // in-game days since the beginning
+static long gChalDay = -1;    // the day the current challenge was rolled for
+static int gChalKind = 0, gChalProg = 0, gChalDone = 0;
+static const char *chalName(int k) {
+  return k == 0 ? "Bank a combo worth 1,000" : k == 1 ? "Land 3 switch tricks" : "Two courier runs in a row, on time";
+}
+static void chalBank(long v);
+static void chalSwitch();
+static void chalRun(int streak);
+static void chalTick();
 struct TrickRec {
   bool valid = false, bail = false;
   long t0 = 0, t1 = 0;
@@ -54079,6 +54094,8 @@ struct Skater {
     if (fresh && std::count(cb.names.begin(), cb.names.end(), nm) < 2) cb.mult++;
     cb.names.push_back(nm);
     cb.timer = COMBO_T;
+    gTrickTotal++;  // stats: every trick, anywhere
+    if (sw) chalSwitch();  // today's challenge
     popup(nm + "  +" + std::to_string(p), {1, .95f, .82f, 1}, 26);
   }
   void bank() {
@@ -54086,6 +54103,7 @@ struct Skater {
     long v = (long)cb.base * std::max(1, cb.mult);
     score += v;
     best = std::max(best, v);
+    chalBank(v);  // today's challenge
     if (v >= 500) gStylePay = v;  // Missions::step pays it as style cash when nothing else is going on
     int m = cb.mult;
     lastBankT = 0;
@@ -66014,6 +66032,31 @@ struct Places {
   static vec3 game_at() { return hero.p + vec3{0, .8f, 0}; }
 };
 static Places places;
+
+// ---- the daily challenge: logic + payout ----
+static void chalComplete() {
+  gChalDone = 1;
+  places.pay(150, "Challenge cleared");
+  gDash.say("CHALLENGE", "Clean. $150 is yours", 0x7ae0ff, 3);
+}
+static void chalBank(long v) {
+  if (gChalKind == 0 && !gChalDone && v >= 1000) chalComplete();
+}
+static void chalSwitch() {
+  if (gChalKind == 1 && !gChalDone && ++gChalProg >= 3) chalComplete();
+}
+static void chalRun(int streak) {
+  if (gChalKind == 2 && !gChalDone && streak >= 2) chalComplete();
+}
+static void chalTick() {
+  if (gChalDay != gDay) {  // midnight rolled over: a new day, a new challenge
+    gChalDay = gDay;
+    gChalKind = (int)(gDay % 3);
+    gChalProg = 0;
+    gChalDone = 0;
+    gDash.say("SPONSOR", std::string("Today only: ") + chalName(gChalKind) + ". $150 when it is in the bag", 0x7ae0ff, 4);
+  }
+}
 // ============================================================================
 //  18. MISSIONS
 //      Twelve jobs that lead into one another, and the machinery they share:
@@ -67039,6 +67082,7 @@ struct Missions {
   long shift = 0;
   int streak = 0, level = 0;
   bool routePend = false;  // courier: a package is aboard but its route is not set up yet
+  int streakBest = 0;  // stats: the best run of on-time courier deliveries
   float best = 0;
   uint32_t beaten = 0, raced = 0;
   std::string where;
@@ -68819,6 +68863,8 @@ void Missions::courier(float dt) {
     goal(mark[0], "Deliver to " + where, 3);
     if (at(mark[0], 7) && len(hero.v) < 1.4f) {
       streak++;
+      chalRun(streak);                              // today's challenge
+      streakBest = std::max(streakBest, streak);    // stats
       long d = (long)(num[1] * num[2] * (1 + .15f * std::min(streak, 10)) + num[0] * .8f);
       shift += d;
       places.pay(d, streak > 1 ? fmt("%d runs in a row", streak).c_str() : "Signed, sealed, delivered");
@@ -70171,6 +70217,11 @@ struct Hud {
   static vec4 C(unsigned h, float a = 1) { return Ink::C(h, a); }
   static Fx ol(float w, unsigned c = Ink::NIGHT, float drop = 0) {
     Fx f;
+    if (gHudHC) {  // high contrast: heavier pure-black outlines and a little drop
+      w *= 1.6f;
+      c = 0x000000;
+      if (drop <= 0) drop = 1.2f;
+    }
     f.ol = w;
     f.oc = C(c);
     f.drop = drop;
@@ -70766,8 +70817,12 @@ struct Hud {
       ink.text(FN_CAPS, 15, x + ink.width(FN_BODY, 15, "Best combo") + 8, y + 77, C(Ink::CAB), commas(k.best), -1, ol(1.8f));
       h = 92;
     }
-    take(x, y, std::max(190.f, ink.width(FN_STEN, 45, n)), h);
-    return y + h + 10;
+    {  // today's challenge, ticking under the score
+      std::string cl = std::string(gChalDone ? "DONE: " : "TODAY: ") + chalName(gChalKind) + (!gChalDone && gChalKind == 1 ? fmt(" (%d/3)", gChalProg) : "");
+      ink.text(FN_BODY, 13.5f, x, y + h + 2, C(gChalDone ? Ink::GO : Ink::DUST), cl, -1, ol(1.5f));
+    }
+    take(x, y, std::max(190.f, ink.width(FN_STEN, 45, n)), h + 22);
+    return y + h + 26;
   }
   // The combo from yb upwards; returns the height it took.
   float combo(const Skater &k, float yb, float dt) {
@@ -72462,6 +72517,10 @@ struct SaveData {
   bool gone = false, asked = false, pinned = false;  // gone: the Vesper at the barricade has been taken; asked: Murray has rung about his cars
   bool music = true, shake = true, invert = false, mute = false;
   int gain = 2, sky = 0, view[2] = {};  // the options, which outlive a game. mute: car radios stay off; view: the cameras
+  int season = 1, leaves = 2, hudhc = 0;  // more options: the season, the leaf fall, the high-contrast HUD
+  long tricks = 0;
+  int streakBest = 0, chalKind = 0, chalProg = 0, chalDone = 0;
+  long chalDay = -1, days = 0;
   bool begun() const { return jobs || secs >= 1; }
   // Every line of the file: written, read and compared through this one list, what matters most first.
   template <class V>
@@ -72500,6 +72559,13 @@ struct SaveData {
     v.set("lessons", known, Hud::L_N);
     v.row("told", told, Hud::L_N, 0, 9);
     v.row("coach", coach, 3, 0, 99);
+    v.num("tricks", tricks, 0, 9999999);
+    v.num("courier_streaks", streakBest, 0, 9999);
+    v.num("days", days, 0, 99999);
+    v.num("chal_day", chalDay, -1, 99999);
+    v.num("chal_kind", chalKind, 0, 2);
+    v.num("chal_prog", chalProg, 0, 3);
+    v.num("chal_done", chalDone, 0, 1);
     v.num("pinned", pinned, 0, 1);
     v.row("pin", pin, 2, -9999, 9999);
     v.num("music", music, 0, 1);
@@ -72507,6 +72573,9 @@ struct SaveData {
     v.num("invert", invert, 0, 1);
     v.num("mouse", gain, 0, 4);
     v.num("weather", sky, 0, 3);
+    v.num("season", season, 0, 3);
+    v.num("leaves", leaves, 0, 3);
+    v.num("hud_hc", hudhc, 0, 1);
     v.num("radio_off", mute, 0, 1);
     v.row("camera", view, 2, 0, 2);
   }
@@ -72879,9 +72948,9 @@ struct Front {
   float t = 0, pageT = 0;
   bool quit = false, title = true, direct = false, asked = false;
   Tally tally;  // asked: QUIT in the middle of a game wants a second press. direct: the map was opened from the game and closes back into it
-  bool shake = true, invert = false;
-  int gain = 2, sky = 0;
-  float startHour = 17.1f;  // options
+  bool shake = true, invert = false, hc = false;
+  int gain = 2, sky = 0, leafI = 2;
+  float startHour = 17.1f;  // options. leafI: the leaf-fall density setting
   vec2 mouse{-1, -1};
   bool moved = false, press = false, click = false;
   float wheel = 0;  // from the window, in canvas units
@@ -72986,18 +73055,34 @@ struct Front {
       case 5:
         sky = (sky + d + 4) % 4;
         break;
+      case 6:
+        gEnv.season = (gEnv.season + d + 4) % 4;
+        break;
+      case 7: {
+        static const float L[] = {0, .5f, 1, 2};
+        leafI = (leafI + d + 4) % 4;
+        gLeafMul = L[leafI];
+      } break;
+      case 8:
+        hc = !hc;
+        gHudHC = hc ? 1 : 0;
+        break;
     }
   }
-  static const int OPT_N = 6;
+  static const int OPT_N = 9;
   std::string optValue(int i) const {
     static const char *D[] = {"DAWN", "MORNING", "NOON", "AFTERNOON", "GOLDEN HOUR", "NIGHT", "MIDNIGHT"}, *S[] = {"AS IT COMES", "CLEAR", "RAIN", "FOG"},
-                      *G[] = {"SLOW", "EASY", "NORMAL", "QUICK", "FAST"};
+                      *G[] = {"SLOW", "EASY", "NORMAL", "QUICK", "FAST"}, *SE[] = {"SUMMER", "AUTUMN", "WINTER", "SPRING"},
+                      *LF[] = {"NONE", "SPARSE", "FULL", "DOUBLE"};
     return i == 0   ? snd.music ? "ON" : "OFF"
            : i == 1 ? shake ? "ON" : "OFF"
            : i == 2 ? invert ? "ON" : "OFF"
            : i == 3 ? G[gain]
            : i == 4 ? D[dayPart(title ? startHour : gEnv.hour)]
-                    : S[sky];
+           : i == 5 ? S[sky]
+           : i == 6 ? SE[gEnv.season]
+           : i == 7 ? LF[leafI]
+                    : hc ? "ON" : "OFF";
   }
 
   // ---- handling. Returns what the game should do ----
@@ -73312,8 +73397,8 @@ struct Front {
     Hud::list(tab, x + 26, y + 84, w - 50, h - 92, z);
   }
   void options(float x, float y, float w) {
-    static const char *N[OPT_N] = {"Music", "Camera shake", "Invert look", "Mouse speed", "Time of day", "Weather"};
-    static const int I[OPT_N] = {IC_RADIO, IC_TAPE, IC_CHEV, IC_ARROW, IC_SUN, IC_RAIN};
+    static const char *N[OPT_N] = {"Music", "Camera shake", "Invert look", "Mouse speed", "Time of day", "Weather", "Season", "Leaf fall", "High contrast"};
+    static const int I[OPT_N] = {IC_RADIO, IC_TAPE, IC_CHEV, IC_ARROW, IC_SUN, IC_RAIN, IC_SUN, IC_BOARD, IC_CHEV};
     ink.text(FN_STEN, 25, x + 28, y + 32, C(Ink::CAB), "HOW YOU LIKE IT");
     ink.checkRow(x + 22, y + 56, w - 44, 3.6f, .85f);
     const float vw = 236, vx = x + w - vw - 30;
@@ -73345,7 +73430,9 @@ struct Front {
             {"Wrecks", fmt("%d", q.wrecks)},
             {"Busted", fmt("%d", q.busts)},
             {"Wiped out", fmt("%d", q.wipes)},
-            {"Trick score", commas(sk8.score)}};
+            {"Trick score", commas(sk8.score)},
+            {"Tricks landed", commas(gTrickTotal)},
+            {"Courier streaks", fmt("%d", missions.streakBest)}};
   }
   void summary(float x, float y, float w) {
     auto f = figures();
@@ -73527,6 +73614,9 @@ void Saves::keep(SaveData &d) const {
   d.invert = front.invert;
   d.gain = front.gain;
   d.sky = front.sky;
+  d.season = gEnv.season;
+  d.leaves = front.leafI;
+  d.hudhc = front.hc ? 1 : 0;
   d.mute = ears.mute;
   d.view[0] = cam.mode;
   d.view[1] = mcam.mode;
@@ -73538,6 +73628,14 @@ void Saves::options() const {
   front.invert = d.invert;
   front.gain = d.gain;
   front.sky = d.sky;
+  front.leafI = d.leaves & 3;
+  front.hc = d.hudhc != 0;
+  gEnv.season = d.season;
+  {
+    static const float L[] = {0, .5f, 1, 2};
+    gLeafMul = L[front.leafI];
+  }
+  gHudHC = d.hudhc;
   ears.mute = d.mute;
   cam.mode = d.view[0];
   mcam.mode = d.view[1];
@@ -73608,6 +73706,13 @@ SaveData Saves::take() const {
   d.coach[0] = hud.hint;
   d.coach[1] = (int)hud.did;
   d.coach[2] = (int)std::min(99.f, hud.prompts);
+  d.tricks = gTrickTotal;
+  d.streakBest = M.streakBest;
+  d.days = gDay;
+  d.chalDay = gChalDay;
+  d.chalKind = gChalKind;
+  d.chalProg = gChalProg;
+  d.chalDone = gChalDone;
   d.pinned = gDash.pinOn;
   d.pin[0] = gDash.pin.x;
   d.pin[1] = gDash.pin.z;
@@ -73678,6 +73783,13 @@ void Saves::apply(const SaveData &d) {
   sk8.best = d.combo;
   sk8.spots = d.skated;
   sk8.recent.clear();
+  gTrickTotal = d.tricks;
+  M.streakBest = d.streakBest;
+  gDay = d.days;
+  gChalDay = d.chalDay;
+  gChalKind = d.chalKind;
+  gChalProg = d.chalProg;
+  gChalDone = d.chalDone;
   gEnv.hour = d.hour;
   Tally &q = front.tally;
   q = Tally();
@@ -73891,6 +74003,12 @@ struct Game {
     clock += DT;
     gTime = (float)clock;
     gEnv.hour = fmodf(gEnv.hour + gEnv.rate * DT / 60, 24.f);
+    {  // midnight rolled over: a new day, a new challenge
+      static float prevH = 17.1f;
+      if (prevH > 20.f && gEnv.hour < 6.f) gDay++;
+      prevH = gEnv.hour;
+      chalTick();
+    }
     gEvents.flip();
     gDash.blips.clear();
     hero.look = norm(hero.mode == PM_BOARD ? yawDir(cam.yaw) : yawDir(mcam.yaw) + vec3{0, -sinf(mcam.pitch), 0});
