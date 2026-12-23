@@ -1982,6 +1982,7 @@ static Env gEnv;
 // Season and option knobs shared by the leaf system, the HUD and the options screen.
 static float gLeafMul = 1;  // leaf and snow density, from the options screen
 static int gHudHC = 0;      // high-contrast HUD on/off
+static int gInside = -1;    // the room he is standing in, or -1 out on the street
 
 // Colours of sky and light by the height of the sun, in linear HDR units; blended between rows.
 enum Pal {
@@ -35480,7 +35481,7 @@ struct Fx {
   // ---- the street trees keep the calendar: autumn leaves, winter snow, a light spring fall ----
   float leafT = 0;
   void leaves(const Snap &s, float dt) {
-    if (gEnv.rain > .55f || gEnv.fog > .8f || gEnv.season == 0) return;
+    if (gInside >= 0 || gEnv.rain > .55f || gEnv.fog > .8f || gEnv.season == 0) return;
     const bool snow = gEnv.season == 2;
     static const vec3 cs[] = {{.78f, .38f, .10f}, {.72f, .17f, .09f}, {.55f, .36f, .14f}, {.86f, .64f, .15f}};
     static const vec3 sn[] = {{.92f, .94f, .98f}, {.85f, .88f, .95f}, {.97f, .97f, 1.f}};
@@ -53982,6 +53983,32 @@ static void chalBank(long v);
 static void chalSwitch();
 static void chalRun(int streak);
 static void chalTick();
+
+// ---- the shop: gear you can buy and ride; small, honest stat changes ----
+static int gGear[3] = {-1, -1, 0};  // equipped deck, wheels, and whether grip tape is down
+static int gGearOwned = 0;          // one bit per GEAR item
+static bool gShopMenu = false;      // the counter menu is up
+static int gShopSel = 0;
+struct GearDef {
+  const char *name, *blurb;
+  long price;
+};
+static const GearDef GEAR[] = {
+    {"STREET DECK", "Steadier manuals", 120},
+    {"PARK DECK", "Faster spins", 180},
+    {"CRUISER WHEELS", "A little more push", 90},
+    {"HARD WHEELS", "Rails run fast", 140},
+    {"GRIP TAPE", "Wet streets bite less", 60},
+};
+static const int GEAR_N = (int)(sizeof GEAR / sizeof GEAR[0]);
+static float gGearPush = 1, gGearRail = 1, gGearGrip = 1, gGearSpin = 1, gGearWet = 1;
+static void gearCalc() {
+  gGearPush = gGear[1] == 0 ? 1.05f : 1.f;
+  gGearRail = gGear[1] == 1 ? 1.12f : 1.f;
+  gGearGrip = gGear[0] == 0 ? .85f : 1.f;
+  gGearSpin = gGear[0] == 1 ? 1.08f : 1.f;
+  gGearWet = gGear[2] ? .6f : 1.f;
+}
 struct TrickRec {
   bool valid = false, bail = false;
   long t0 = 0, t1 = 0;
@@ -55094,15 +55121,16 @@ struct Skater {
       if (pushT < 0 || pushT > .78f) pushT = pushT < 0 ? .10f : 0;
       float w = pushT > .18f && pushT < .48f ? 1.f : 0;
       if (pushT >= .18f && pushT - DT < .18f) snd.play(SX_PUSH, .35f, 0, r.r(.9f, 1.1f));
-      s += (1.6f + 13.f * w) * (1 - s / PUSH_MAX) * DT * (1 - .12f * sat(gEnv.wet));  // wet pavement: the push bites less
+      s += (1.6f + 13.f * w) * (1 - s / PUSH_MAX) * DT * (1 - .12f * sat(gEnv.wet) * gGearWet) * gGearPush;
+      // wet pavement: the push bites less; cruiser wheels help
     }
     if (pushT >= 0) {
       pushT += DT;
       if (pushT > .78f && !wantPush) pushT = -1;
     }
-    float drag = .16f + .0055f * s * s + (manual ? .25f : 0) + (wet > .5f ? .6f : 0) + .25f * sat(gEnv.wet);
+    float drag = .16f + .0055f * s * s + (manual ? .25f : 0) + (wet > .5f ? .6f : 0) + .25f * sat(gEnv.wet) * gGearWet;
     if (brake) {
-      drag += 8.5f * (1 - .35f * sat(gEnv.wet));  // braking slips on a wet street
+      drag += 8.5f * (1 - .35f * sat(gEnv.wet) * gGearWet);  // braking slips on a wet street
       brakeT = .1f;
       pushT = -1;
     }
@@ -55167,7 +55195,7 @@ struct Skater {
       mT += DT;
       tired += DT;
       float in_ = (in.down[K_UP] && !manW ? 1.f : 0) - (in.down[K_DOWN] && !manS ? 1.f : 0);
-      mBalV = damp(mBalV, wobble(mBal, mT, manNose ? 3.7f : 3.1f) * (manNose ? 1.16f : 1), 6, DT);
+      mBalV = damp(mBalV, wobble(mBal, mT, manNose ? 3.7f : 3.1f) * (manNose ? 1.16f : 1) * gGearGrip, 6, DT);
       mBal += (mBalV + in_ * 2.1f) * DT;
       if (cb.on) {
         cb.base += (manNose ? 130.f : 110.f) * stale() * DT;
@@ -55274,7 +55302,7 @@ struct Skater {
     wantMod = in.down[K_UP] ? 1 : in.down[K_DOWN] ? -1 : 0;
     float rt = vert ? 9 : seekRail();
     // spin with A / D; let go and the board lines itself up for the landing
-    spinV = damp(spinV, steer * SPIN_RATE, 11, DT);
+    spinV = damp(spinV, steer * SPIN_RATE * gGearSpin, 11, DT);
     yaw += spinV * DT;
     spin += spinV * DT;
     bool idle_ = fabsf(steer) < .3f;
@@ -55377,7 +55405,8 @@ struct Skater {
     tired += DT;
     q.at(gs, &d);
     d = d * gdir;
-    gv += -GRAV * d.y * DT - (q.surf == SF_METAL ? .45f : 1.0f) * DT * (1 - .3f * sat(gEnv.wet));  // wet rails run fast
+    gv += -GRAV * d.y * DT - (q.surf == SF_METAL ? .45f : 1.0f) * DT * (1 - .3f * sat(gEnv.wet)) / gGearRail;
+    // wet rails run fast; hard wheels faster still
     gs += gv * gdir * DT;
     snapO = damp(snapO, {0, 0, 0}, 16, DT);
     pos = q.at(gs, &d) + snapO;
@@ -66538,6 +66567,269 @@ static const std::vector<vec3> RUN_BIKES = {{440, 1, 166},    {440, 1, 330},    
 static const std::vector<vec3> RUN_CARS = {{1804, 1, -763}, {1584, 1, -765}, {1232, 1, -765}, {880, 1, -765}, {792, 1, -646}, {792, 1, -266}, {792, 1, 38},
                                            {792, 1, 330},   {704, 1, 375},   {352, 1, 375},   {0, 1, 375},    {-350, 1, 375}, {-434, 1, 260}, {-434, 1, 86}};
 
+// ---- walk-in interiors: two rooms over the Hudson, reached through marked doors ----
+// The rooms are Places::solid shells with their own meshes and props; the doors are
+// beacons on the street. Inside: a keeper who sells gear, a dispatcher, a wall board
+// that reads out your stats and a radio. Workers are pinned pedestrians.
+struct Interiors {
+  struct Room {
+    vec3 door, p, keeper, board, radio;
+    float keeperYaw;
+    const char *name, *who;
+    bool shop;
+  };
+  Room rooms[2] = {
+      {{-38.f, 1.f, 26.f},
+       {-820.f, 60.f, 120.f},
+       {-.9f, 0, -3.75f},
+       {-4.75f, 0, 1.5f},
+       {-.6f, 0, -2.7f},
+       PI / 2,
+       "SECOND DECK",
+       "MOE",
+       true},
+      {{628.f, 1.f, 352.f},
+       {-820.f, 60.f, 260.f},
+       {-2.6f, 0, -3.8f},
+       {-4.75f, 0, 1.5f},
+       {-2.6f, 0, -2.2f},
+       PI / 2,
+       "DEPOT OFFICE",
+       "DISPATCH",
+       false},
+  };
+  GpuMesh shopM, depotM;
+  int keeperSlot[2] = {-1, -1};
+  int out_ = 0;
+  int sayI = 0;
+  static const char *const DP[3];
+
+  void init() {
+    for (int i = 0; i < 2; i++) {
+      Room &r = rooms[i];
+      auto wall = [&](vec3 c, vec3 h) { Places::solid(r.p + c, h, 0); };
+      wall({0, -.12f, 0}, {5.4f, .13f, 4.4f});   // the floor
+      wall({0, 3.55f, 0}, {5.4f, .12f, 4.4f});   // the roof
+      wall({-5.f, 1.75f, 0}, {.14f, 1.75f, 4.1f});   // back
+      wall({5.f, 1.75f, -2.6f}, {.14f, 1.75f, 1.4f});  // front, either side of the door gap
+      wall({5.f, 1.75f, 2.6f}, {.14f, 1.75f, 1.4f});
+      wall({0, 1.75f, -4.f}, {5.1f, 1.75f, .14f});   // sides
+      wall({0, 1.75f, 4.f}, {5.1f, 1.75f, .14f});
+      if (r.shop) wall({.4f, .45f, -3.2f}, {1.4f, .45f, .3f});  // the counter
+      else wall({-2.6f, .4f, -2.9f}, {1.1f, .4f, .5f});         // the dispatch desk
+    }
+    build();
+  }
+  void build() {
+    Finish wall = S(0x2a2d33, M_PAINT, .8f), outside = S(0x3d4450, M_PAINT, .8f), floorF = S(0x55585c, M_SIDEWALK, .95f),
+           wood = S(0x6a4a2c, M_WOOD, .9f), dark = S(0x17181c, M_PLAIN, .5f), glow = S(0xfff4d8, M_GLOW, .5f, .8f),
+           deckA = S(0xd8d2c0, M_PAINT, .6f), deckB = S(0x2f8f86, M_PAINT, .6f), deckC = S(0xf5b52a, M_PAINT, .6f),
+           mapc = S(0x1f3558, M_PLAIN, .9f), rug = S(0x8a4030, M_CLOTH, .9f);
+    for (int i = 0; i < 2; i++) {
+      Mesh m;
+      MB b(&m);
+      b.st = floorF;
+      b.box({0, -.01f, 0}, {5.2f, .02f, 4.2f}, 4);
+      b.st = outside;
+      b.box({-5.f, 1.75f, 0}, {.16f, 1.8f, 4.15f});  // shell, seen from without
+      b.box({5.f, 1.75f, -2.6f}, {.16f, 1.8f, 1.45f});
+      b.box({5.f, 1.75f, 2.6f}, {.16f, 1.8f, 1.45f});
+      b.box({0, 1.75f, -4.f}, {5.15f, 1.8f, .16f});
+      b.box({0, 1.75f, 4.f}, {5.15f, 1.8f, .16f});
+      b.box({0, 3.58f, 0}, {5.45f, .14f, 4.45f});
+      b.st = wall;
+      b.box({-4.9f, 1.75f, 0}, {.08f, 1.75f, 4.05f});  // the inside face of the back wall
+      b.st = glow;
+      for (float x : {-2.5f, 1.8f}) b.box({x, 3.4f, 0}, {.9f, .03f, .09f});
+      if (rooms[i].shop) {
+        b.st = wood;
+        b.box({.4f, .45f, -3.2f}, {1.4f, .45f, .3f});  // the counter
+        b.st = S(0x8a6a3c, M_WOOD, .85f);
+        b.box({.4f, .92f, -3.2f}, {1.45f, .04f, .34f});
+        b.st = deckA;
+        b.box({-.6f, 1.0f, -3.28f}, {.18f, .1f, .02f});  // a deck on the counter
+        b.st = dark;
+        b.box({-.6f, 1.12f, -3.2f}, {.14f, .05f, .09f});  // the radio
+        for (int d = 0; d < 3; d++) {  // decks on the back wall
+          b.st = d == 0 ? deckB : d == 1 ? deckC : deckA;
+          b.box({-4.72f, 1.3f + d * .5f, -2.2f + d * 1.3f}, {.03f, .22f, .09f});
+        }
+        b.st = S(0x8a6a3c, M_WOOD, .85f);
+        b.box({-4.75f, 1.15f, -1.4f}, {.1f, .05f, 1.6f});  // the shelf they sit on
+        b.st = rug;
+        b.box({0, .015f, .9f}, {2.2f, .015f, 1.3f});
+      } else {
+        b.st = wood;
+        b.box({-2.6f, .4f, -2.9f}, {1.1f, .4f, .5f});  // the desk
+        b.st = dark;
+        b.box({-2.6f, .86f, -2.95f}, {.16f, .06f, .1f});  // the radio, and a paper stack
+        b.box({-1.9f, .84f, -2.8f}, {.12f, .03f, .16f});
+        b.st = mapc;
+        b.box({-4.86f, 2.f, -1.f}, {.04f, 1.05f, 1.7f});  // the wall map of the routes
+        b.st = glow;
+        b.box({-4.8f, 2.3f, -1.4f}, {.02f, .03f, .5f});
+        b.box({-4.8f, 1.8f, -.2f}, {.02f, .03f, .4f});
+        b.box({-4.8f, 2.f, .9f}, {.02f, .03f, .35f});
+      }
+      b.st = dark;  // the board both rooms share, for the numbers
+      b.box({-4.86f, 2.f, 1.9f}, {.04f, .7f, 1.f});
+      b.st = glow;
+      b.box({-4.8f, 2.f, 1.9f}, {.02f, .55f, .85f});
+      (i == 0 ? shopM : depotM).upload(m);
+    }
+  }
+  void staff(int i) {
+    Room &r = rooms[i];
+    vec3 kp = r.p + r.keeper;
+    if (keeperSlot[i] >= 0 && keeperSlot[i] < (int)(sizeof life.npc / sizeof life.npc[0])) {
+      Life::Npc &n = life.npc[keeperSlot[i]];
+      if (n.on && len(n.p - kp) < .6f) return;
+    }
+    int j = life.settle(kp, r.keeperYaw, Life::M_STAND, Life::AC_VEND);
+    if (j < 0) return;
+    keeperSlot[i] = j;
+    Life::Npc &n = life.npc[j];
+    n.vendor = true;
+    n.look = roleLook(RL_CLERK, life.r);
+    if (n.look.bag == 2 || n.look.bag == 3) n.look.bag = 0;
+    n.lk = gWardrobe.put(n.look);
+  }
+  void tp(vec3 to, float yaw) {
+    if (hero.mode == PM_BOARD) {
+      sk8.pos = to;
+      sk8.vel = {0, 0, 0};
+      sk8.st = SK_GROUND;
+      sk8.yaw = yaw;
+      hero.p = sk8.pos;
+      hero.v = sk8.vel;
+    } else {
+      hero.p = to;
+      hero.v = {0, 0, 0};
+    }
+    hero.yaw = yaw;
+    cam.init = false;
+    snd.play(SX_DOOR, .6f);
+  }
+  void place(int i) {  // the actual move, hidden by the dip to black
+    gShopMenu = false;
+    if (i < 0) {
+      const Room &r = rooms[out_];
+      vec3 to = r.door + yawDir(0) * 1.7f;
+      to.y = W.ground(to.x, to.z, to.y + 2).y + .05f;
+      tp(to, PI);
+      gInside = -1;
+      return;
+    }
+    const Room &r = rooms[i];
+    out_ = i;
+    vec3 to = r.p + vec3{3.4f, .05f, 0};
+    tp(to, PI);  // facing into the room
+    staff(i);
+    gDash.say(r.name, r.shop ? "Boards on the wall, wheels in the case. The keeper nods" : "Dispatch looks up from the map. The coffee is terrible", 0x7ae0ff, 3);
+    gInside = i;
+  }
+  void doors() {  // outside: the two street doors
+    for (int i = 0; i < 2; i++) {
+      Room &r = rooms[i];
+      unsigned col = r.shop ? 0x7ae0ff : 0xffb04a;
+      gDash.blip(r.door, col, r.shop ? BI_SKATE : BI_JOB, false, r.name);
+      if (len2(flat(r.door - hero.p)) > 110 * 110) continue;
+      beacons.add(r.door + vec3{0, .05f, 0}, 1.3f, col, false);
+      if (!near2(r.door, hero.p, 2.8f, 3)) continue;
+      if (hero.mode != PM_FOOT && hero.mode != PM_BOARD) continue;
+      gDash.hint(std::string("E: into ") + r.name, .2f);
+      if (!gKeys.act) continue;
+      gKeys.act = false;
+      places.dip([this, i] { place(i); });
+    }
+  }
+  void inside() {  // in a room: the way out and everything in arm's reach
+    Room &r = rooms[gInside];
+    vec3 exitP = r.p + vec3{3.4f, .05f, 0};
+    beacons.add(exitP + vec3{0, .05f, 0}, 1.f, 0x8a7a40, false);
+    if (near2(exitP, hero.p, 1.8f, 3)) {
+      gDash.hint("E: back to the street", .2f);
+      if (gKeys.act) {
+        gKeys.act = false;
+        places.dip([this] { place(-1); });
+        return;
+      }
+    }
+    if (near2(r.p + r.keeper, hero.p, 2.7f, 3)) {
+      gDash.hint(r.shop ? "E: browse the racks" : "E: talk to dispatch", .2f);
+      if (gKeys.act) {
+        gKeys.act = false;
+        if (r.shop) {
+          gShopMenu = true;
+          gShopSel = 0;
+        } else {
+          gDash.talk(r.who, DP[sayI++ % 3]);
+        }
+      }
+    }
+    if (gKeys.act && near2(r.p + r.board, hero.p, 2.3f, 3)) {
+      gKeys.act = false;
+      gDash.talk(r.shop ? "SHOP BOARD" : "DEPOT BOARD", fmt("Tricks landed %s. Best combo %s", commas(gTrickTotal).c_str(), commas(sk8.best).c_str()));
+      gDash.talk(r.shop ? "SHOP BOARD" : "DEPOT BOARD", fmt("Trick score %s. Cash $%s. Day %d", commas(sk8.score).c_str(), commas(hero.cash).c_str(), (int)gDay + 1));
+    }
+    if (r.shop && gKeys.act && near2(r.p + r.radio, hero.p, 1.9f, 3)) {
+      gKeys.act = false;
+      snd.music = !snd.music;
+      gDash.hint(fmt("The radio: %s", snd.music ? "ON" : "OFF"), 2);
+    }
+    if (!r.shop && gKeys.act && near2(r.p + vec3{-4.4f, 0, -1.f}, hero.p, 2.3f, 3)) {  // the challenge board by the map
+      gKeys.act = false;
+      std::string cl = std::string("Today: ") + chalName(gChalKind) + (gChalDone ? ". Done - $150 taken" : gChalKind == 1 ? fmt(" (%d/3)", gChalProg) : ". $150 when it is in the bag");
+      gDash.talk("CHALLENGE BOARD", cl);
+    }
+  }
+  void step() {
+    if (gInside < 0)
+      doors();
+    else
+      inside();
+  }
+  bool keys(const Input &in) {  // the counter menu owns the input while it is up
+    if (!gShopMenu) return false;
+    if (in.hit[K_UP]) gShopSel = (gShopSel + GEAR_N) % (GEAR_N + 1);
+    if (in.hit[K_DOWN]) gShopSel = (gShopSel + 1) % (GEAR_N + 1);
+    if (gShopSel == GEAR_N && (in.hit[K_ACT] || in.hit[K_OK])) gShopMenu = false;
+    if (gShopSel < GEAR_N && (in.hit[K_X] || in.hit[K_HELP])) gShopMenu = false;
+    if (gShopSel < GEAR_N && (in.hit[K_ACT] || in.hit[K_OK])) buy(gShopSel);
+    return true;
+  }
+  void buy(int i) {
+    int bit = 1 << i;
+    if (!(gGearOwned & bit)) {
+      if (!places.spend(GEAR[i].price)) return;  // spend() already explains himself
+      gGearOwned |= bit;
+    }
+    if (i < 2)
+      gGear[0] = i;  // the new deck replaces the old one
+    else if (i < 4)
+      gGear[1] = i - 2;
+    else
+      gGear[2] = 1;
+    gearCalc();
+    snd.play(SX_CASH, .5f);
+    gDash.say("SECOND DECK", fmt("%s. %s", GEAR[i].name, GEAR[i].blurb), 0x7ae0ff, 2.5f);
+  }
+  void draw(MB &b, const Snap &s, const View &v) {
+    for (int i = 0; i < 2; i++) {
+      Room &r = rooms[i];
+      if (gInside != i && len2(r.p - v.eye) > 260 * 260) continue;
+      R.inst(i == 0 ? &shopM : &depotM, mAt(r.p, 0));
+      R.light(r.p + vec3{0, 3.1f, 0}, {1.05f, 1.f, .85f}, 13);
+    }
+  }
+};
+static Interiors inter;
+const char *const Interiors::DP[3] = {
+    "Runs pay by distance, damage and the clock. Two clean ones in a row, the fee climbs",
+    "Lose the package, lose the fee. Land hard and it dents - ride like the eggs are yours",
+    "Any two wheels. The depot vouches for bicycles, BMX and anything that leans",
+};
+
 struct Missions {
   enum { TAXI = 20, VIGIL, STREET, CROSS, TRICKS, COURIER };
   int cur = -1, st = 0;
@@ -66582,7 +66874,7 @@ struct Missions {
   float ring = 0;
   Look dex;
 
-  void init() { places.init(); }
+  void init() { places.init(); inter.init(); }
   // ---- what the scripts are written with ----
   void next(int s = -1) {
     st = s < 0 ? st + 1 : s;
@@ -66741,6 +67033,7 @@ struct Missions {
     if (in.hit[K_ACT]) gKeys.act = true;
     if (in.hit[K_T]) gKeys.retry = true;
     if (in.hit[K_OK] || in.hit[K_OLLIE] || in.hit[K_ENTER]) gKeys.ok = true;
+    if (inter.keys(in)) return true;  // the counter menu owns the input while it is up
     if (talking() || places.busy() || own) return true;
     // F takes the car the job needs, also when something else is parked closer
     if (in.hit[K_ENTER] && player.sinceMode > .2f && reach(pull)) {
@@ -67235,6 +67528,7 @@ struct Missions {
     for (auto &a : act) cast(a);
     for (auto &a : host) cast(a);
     places.draw(b, s, v);
+    inter.draw(b, s, v);
   }
 };
 static Missions missions;
@@ -69086,6 +69380,7 @@ void Missions::step(float dt) {
   callT = std::max(0.f, callT - dt);
   places.step(dt);
   sceneStep(dt);
+  inter.step();  // street doors and the rooms: they work during jobs too
   if (!call.empty()) {
     call.front().t -= dt;
     if (call.front().t <= 0 && gDash.line.size() < 3) {
@@ -70064,6 +70359,32 @@ struct Ink {
   }  // the band along the side of a cab
 };
 static Ink ink;
+
+// The gear menu, up while the keeper rings you up. Input is swallowed by Missions::keys.
+static void shopUI() {
+  if (!gShopMenu) return;
+  const float W_ = 460, H_ = 96 + (GEAR_N + 1) * 42 + 58, X = ink.W * .5f - W_ * .5f, Y = ink.H * .5f - H_ * .5f;
+  ink.plate(X, Y, W_, H_, .92f, 14);
+  ink.text(FN_STEN, 25, X + 24, Y + 34, Ink::C(Ink::CAB), "SECOND DECK");
+  ink.text(FN_BODY, 14, X + 24, Y + 60, Ink::C(Ink::DUST), fmt("Cash $%s", commas(hero.cash).c_str()));
+  for (int i = 0; i <= GEAR_N; i++) {
+    float yy = Y + 98 + i * 42;
+    bool on = i == gShopSel;
+    if (on) ink.box(X + 16, yy - 18, W_ - 32, 36, 7, Ink::C(0x34313b));
+    if (i == GEAR_N) {
+      ink.text(FN_CAPS, 19, X + 28, yy, Ink::C(on ? Ink::CAB : Ink::PAPER), "THAT'S ENOUGH", -1);
+      continue;
+    }
+    const bool owned = gGearOwned >> i & 1;
+    const int slot = i < 2 ? 0 : i < 4 ? 1 : 2, val = i < 2 ? i : i < 4 ? i - 2 : 1;
+    const bool riding = gGear[slot] == val;
+    ink.text(FN_CAPS, 19, X + 28, yy, Ink::C(on ? Ink::CAB : Ink::PAPER), GEAR[i].name, -1);
+    ink.text(FN_BODY, 14, X + 34 + ink.width(FN_CAPS, 19, GEAR[i].name), yy, Ink::C(Ink::DUST), GEAR[i].blurb, -1);
+    const char *tag = riding ? "RIDING" : owned ? "OWNED" : fmt("$%s", commas(GEAR[i].price).c_str()).c_str();
+    ink.text(FN_CAPS, 15, X + W_ - 28, yy, Ink::C(riding ? Ink::GO : owned ? Ink::DUST : Ink::CAB), tag, 1);
+  }
+  ink.text(FN_BODY, 14, X + 24, Y + H_ - 26, Ink::C(Ink::DUST), "W S choose   E buy or ride   X put the wallet away");
+}
 // ============================================================================
 //  20. HUD
 //      Everything over the picture while the game runs. Crate stencil for
@@ -70138,7 +70459,7 @@ static const KeySheet &keySheet(int g) {
           {"O", "Impossible"},
           {"N", "Hold: indy grab. With W: nose, S: tail"},
           {"M", "Hold: method grab. With W: crail, S: stale"}}},
-        {"BOARD", {{"G", "Step off"}, {"F", "Take a ride"}, {"R", "Back to the block"}}},
+        {"BOARD", {{"G", "Step off"}, {"F", "Take a ride"}, {"R", "Back to the block"}, {"E", "Doors, counters, people"}}},
         GAME}},
       {"BMX",
        IC_BMX,
@@ -71388,6 +71709,7 @@ struct Hud {
     Ink::Dim all(ink, over ? sat(1 - hero.deadT * 2.5f) : 1);
     corner(dt);
     dial(s, dt);
+    shopUI();
     float yc;
     {
       Ink::Dim calm(ink, 1 - helpA);
@@ -72521,6 +72843,8 @@ struct SaveData {
   long tricks = 0;
   int streakBest = 0, chalKind = 0, chalProg = 0, chalDone = 0;
   long chalDay = -1, days = 0;
+  int gear[3] = {-1, -1, 0};
+  int gearOwned = 0;  // which shop gear he owns; gear: deck, wheels, grip equipped
   bool begun() const { return jobs || secs >= 1; }
   // Every line of the file: written, read and compared through this one list, what matters most first.
   template <class V>
@@ -72566,6 +72890,8 @@ struct SaveData {
     v.num("chal_kind", chalKind, 0, 2);
     v.num("chal_prog", chalProg, 0, 3);
     v.num("chal_done", chalDone, 0, 1);
+    v.row("gear", gear, 3, -1, 5);
+    v.num("gear_owned", gearOwned, 0, 99);
     v.num("pinned", pinned, 0, 1);
     v.row("pin", pin, 2, -9999, 9999);
     v.num("music", music, 0, 1);
@@ -73713,6 +74039,10 @@ SaveData Saves::take() const {
   d.chalKind = gChalKind;
   d.chalProg = gChalProg;
   d.chalDone = gChalDone;
+  d.gear[0] = gGear[0];
+  d.gear[1] = gGear[1];
+  d.gear[2] = gGear[2];
+  d.gearOwned = gGearOwned;
   d.pinned = gDash.pinOn;
   d.pin[0] = gDash.pin.x;
   d.pin[1] = gDash.pin.z;
@@ -73790,6 +74120,13 @@ void Saves::apply(const SaveData &d) {
   gChalKind = d.chalKind;
   gChalProg = d.chalProg;
   gChalDone = d.chalDone;
+  gGear[0] = d.gear[0];
+  gGear[1] = d.gear[1];
+  gGear[2] = d.gear[2];
+  gGearOwned = d.gearOwned;
+  gearCalc();
+  gInside = -1;
+  gShopMenu = false;
   gEnv.hour = d.hour;
   Tally &q = front.tally;
   q = Tally();
